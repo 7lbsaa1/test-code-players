@@ -1,0 +1,411 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------- helpers ----------------
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn() && request.auth.token.email == 'admin@codeplayers.app';
+    }
+    function banned() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.banned == true;
+    }
+    function active() { return signedIn() && !banned(); }
+    function teamKey(t) { return t == 1 ? '1' : '2'; }
+
+    // ---------------- users ----------------
+    match /users/{uid} {
+      allow get: if request.auth.uid == uid || isAdmin();
+      allow list: if isAdmin();
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['name', 'banned', 'createdAt'])
+        && request.resource.data.banned == false
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 3
+        && request.resource.data.name.size() <= 14;
+      // a player may only change their own display name; banned is immutable for them
+      allow update: if isAdmin()
+        || (active() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+            && request.resource.data.banned == resource.data.banned
+            && request.resource.data.name is string
+            && request.resource.data.name.size() >= 3
+            && request.resource.data.name.size() <= 14);
+      allow delete: if false;
+    }
+
+    // ---------------- rooms ----------------
+    match /rooms/{code} {
+
+      function room() { return resource.data; }
+      function isMember() { return request.auth.uid in room().members.keys(); }
+      function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+      function only(keys) { return changed().hasOnly(keys); }
+      function same(f) { return request.resource.data[f] == resource.data[f]; }
+      function phaseIdSteps(n) {
+        return request.resource.data.phaseId == resource.data.phaseId + n;
+      }
+      function isHinterSeat() {
+        return room().seats.t1 == request.auth.uid || room().seats.t2 == request.auth.uid;
+      }
+      function isHinterOfTurn() {
+        return (room().turn.team == 1 && room().seats.t1 == request.auth.uid)
+            || (room().turn.team == 2 && room().seats.t2 == request.auth.uid);
+      }
+      function isGuesserOfTurn() {
+        return (room().turn.team == 1 && room().seats.b1 == request.auth.uid)
+            || (room().turn.team == 2 && room().seats.b2 == request.auth.uid);
+      }
+      function membersDiff() {
+        return request.resource.data.members.diff(resource.data.members);
+      }
+      function scoresGrowSafely() {
+        return request.resource.data.scores['1'] >= resource.data.scores['1']
+          && request.resource.data.scores['2'] >= resource.data.scores['2']
+          && request.resource.data.scores['1'] <= resource.data.scores['1'] + 1
+          && request.resource.data.scores['2'] <= resource.data.scores['2'] + 1;
+      }
+      function usedPlayersGrowsSafely() {
+        return request.resource.data.usedPlayers.size() >= resource.data.usedPlayers.size()
+          && request.resource.data.usedPlayers.size() <= resource.data.usedPlayers.size() + 1
+          && request.resource.data.usedPlayers.removeAll(resource.data.usedPlayers).size() <= 1;
+      }
+      function timerReached(field) {
+        return request.time.toMillis() >= resource.data[field] - 5000;
+      }
+      function turnTimerReached() {
+        return request.time.toMillis() >= resource.data.turn.endsAt - 5000;
+      }
+
+      // joining: a nonmember may only add themselves, while the room is in the lobby
+      function joinValid() {
+        return active()
+          && !isMember()
+          && resource.data.status == 'lobby'
+          && only(['members'])
+          && membersDiff().addedKeys() == [request.auth.uid].toSet()
+          && membersDiff().removedKeys().size() == 0
+          && membersDiff().changedKeys().size() == 0
+          && request.resource.data.members.size() <= 4
+          && request.resource.data.members[request.auth.uid].name is string
+          && request.resource.data.members[request.auth.uid].name.size() >= 1
+          && request.resource.data.members[request.auth.uid].name.size() <= 24;
+      }
+
+      // leaving: a member may only remove themselves (their seats free up, host may pass on)
+      function leaveValid() {
+        return active()
+          && isMember()
+          && resource.data.status == 'lobby'
+          && only(['members', 'seats', 'hostUid'])
+          && membersDiff().removedKeys() == [request.auth.uid].toSet()
+          && membersDiff().addedKeys().size() == 0
+          && membersDiff().changedKeys().size() == 0
+          && request.resource.data.seats.t1 != request.auth.uid
+          && request.resource.data.seats.b1 != request.auth.uid
+          && request.resource.data.seats.t2 != request.auth.uid
+          && request.resource.data.seats.b2 != request.auth.uid
+          && (request.resource.data.seats.t1 == resource.data.seats.t1 || resource.data.seats.t1 == request.auth.uid)
+          && (request.resource.data.seats.b1 == resource.data.seats.b1 || resource.data.seats.b1 == request.auth.uid)
+          && (request.resource.data.seats.t2 == resource.data.seats.t2 || resource.data.seats.t2 == request.auth.uid)
+          && (request.resource.data.seats.b2 == resource.data.seats.b2 || resource.data.seats.b2 == request.auth.uid)
+          && (same('hostUid') || (resource.data.hostUid == request.auth.uid
+                && request.resource.data.hostUid in request.resource.data.members.keys()));
+      }
+
+      // sitting down / standing up: per seat, the caller may only vacate their own
+      // seat (to null) or take a free one; occupied seats of others are untouchable
+      function seatSelfValid() {
+        return active()
+          && isMember()
+          && resource.data.status == 'lobby'
+          && only(['seats'])
+          && seatMoveOk('t1') && seatMoveOk('b1') && seatMoveOk('t2') && seatMoveOk('b2');
+      }
+      function seatMoveOk(seat) {
+        return request.resource.data.seats[seat] == resource.data.seats[seat]
+          || (resource.data.seats[seat] == request.auth.uid
+              && request.resource.data.seats[seat] == null)
+          || (resource.data.seats[seat] == null
+              && request.resource.data.seats[seat] == request.auth.uid);
+      }
+
+      // randomize: full reassignment, but seats must cover exactly the members, no duplicates
+      function seatRandomizeValid() {
+        let newSeats = [request.resource.data.seats.t1, request.resource.data.seats.b1,
+                        request.resource.data.seats.t2, request.resource.data.seats.b2];
+        let nonNull = newSeats.removeAll([null]);
+        return active()
+          && isMember()
+          && resource.data.status == 'lobby'
+          && only(['seats'])
+          && nonNull.toSet().size() == nonNull.size()
+          && nonNull.toSet().hasAll(resource.data.members.keys())
+          && resource.data.members.keys().toSet().hasAll(nonNull);
+      }
+
+      // starting: lobby -> rules, all seats taken, only status/rulesEndsAt/phaseId move
+      function startGameValid() {
+        return active()
+          && isMember()
+          && resource.data.status == 'lobby'
+          && only(['status', 'rulesEndsAt', 'phaseId'])
+          && request.resource.data.status == 'rules'
+          && request.resource.data.rulesEndsAt is number
+          && phaseIdSteps(1)
+          && request.resource.data.seats.t1 != null
+          && request.resource.data.seats.b1 != null
+          && request.resource.data.seats.t2 != null
+          && request.resource.data.seats.b2 != null;
+      }
+
+      // hint: only the seated hinter of the turn's team, phase hint -> guess
+      function hintValid() {
+        let t = resource.data.turn;
+        let nt = request.resource.data.turn;
+        let nh = request.resource.data.hints;
+        return active()
+          && isMember()
+          && resource.data.status == 'playing'
+          && same('status')
+          && t != null && t.phase == 'hint'
+          && isHinterOfTurn()
+          && only(['hints', 'turn', 'phaseId'])
+          && phaseIdSteps(1)
+          && nt.phase == 'guess'
+          && nt.team == t.team && nt.id == t.id && nt.failed == t.failed
+          && nt.endsAt is number
+          && nh.size() == resource.data.hints.size() + 1
+          && nh.removeAll(resource.data.hints).size() == 1
+          && nh[nh.size() - 1].uid == request.auth.uid
+          && nh[nh.size() - 1].team == t.team
+          && nh[nh.size() - 1].text is string
+          && nh[nh.size() - 1].text.size() >= 1
+          && nh[nh.size() - 1].text.size() <= 24
+          && nh[nh.size() - 1].name is string;
+      }
+
+      // guess: only the seated guesser of the turn's team, phase guess -> judge
+      function guessValid() {
+        let t = resource.data.turn;
+        let nt = request.resource.data.turn;
+        let g = request.resource.data.lastGuess;
+        return active()
+          && isMember()
+          && resource.data.status == 'playing'
+          && same('status')
+          && t != null && t.phase == 'guess'
+          && isGuesserOfTurn()
+          && only(['lastGuess', 'turn', 'phaseId'])
+          && phaseIdSteps(1)
+          && nt.phase == 'judge'
+          && nt.team == t.team && nt.id == t.id && nt.failed == t.failed
+          && nt.endsAt is number
+          && g != null
+          && g.team == t.team
+          && g.text is string && g.text.size() >= 1 && g.text.size() <= 60
+          && g.name is string;
+      }
+
+      // judge: only the hinter of the turn's team rules on the guess
+      function judgeValid() {
+        let t = resource.data.turn;
+        let nt = request.resource.data.turn;
+        let tk = teamKey(t.team);
+        let ok = teamKey(3 - t.team);
+        return active()
+          && isMember()
+          && resource.data.status == 'playing'
+          && same('status')
+          && t != null && t.phase == 'judge'
+          && isHinterOfTurn()
+          && only(['scores', 'turn', 'lastEvent', 'revealPlayerId', 'usedPlayers', 'phaseId'])
+          && phaseIdSteps(1)
+          && scoresGrowSafely()
+          // only the judging team's score may move
+          && request.resource.data.scores[ok] == resource.data.scores[ok]
+          && usedPlayersGrowsSafely()
+          && nt != null
+          && nt.phase in ['hint', 'reveal']
+          && (request.resource.data.lastEvent == null
+              || (request.resource.data.lastEvent.kind in ['correct', 'wrong', 'skip']
+                  && request.resource.data.lastEvent.team in [1, 2]))
+          && (request.resource.data.revealPlayerId == null
+              || request.resource.data.revealPlayerId is string);
+      }
+
+      // advance: timer-driven phase progression, callable by any member once time is up
+      function advanceValid() {
+        return advanceFromRules() || advancePlaying();
+      }
+      function advanceCommon(keys) {
+        return active()
+          && isMember()
+          && only(keys)
+          && phaseIdSteps(1)
+          && same('code') && same('hostUid') && same('rounds') && same('duration')
+          && same('members') && same('seats')
+          && scoresGrowSafely()
+          && usedPlayersGrowsSafely();
+      }
+      function advanceFromRules() {
+        return advanceCommon(['status', 'rulesEndsAt', 'round', 'starter', 'hints',
+                            'lastGuess', 'revealPlayerId', 'turn', 'phaseId'])
+          && resource.data.status == 'rules'
+          && request.resource.data.status == 'playing'
+          && request.resource.data.rulesEndsAt == null
+          && timerReached('rulesEndsAt')
+          && request.resource.data.round == resource.data.round + 1
+          && request.resource.data.hints == []
+          && request.resource.data.lastGuess == null
+          && request.resource.data.revealPlayerId == null
+          && request.resource.data.turn != null
+          && request.resource.data.turn.phase == 'hint'
+          && request.resource.data.starter in [1, 2];
+      }
+      function advancePlaying() {
+        return advanceCommon(['turn', 'lastEvent', 'scores', 'revealPlayerId', 'usedPlayers',
+                            'totalRounds', 'status', 'winnerTeam', 'round', 'starter',
+                            'hints', 'lastGuess', 'phaseId'])
+          && resource.data.status == 'playing'
+          && resource.data.turn != null
+          && turnTimerReached()
+          && request.resource.data.totalRounds >= resource.data.totalRounds
+          && request.resource.data.totalRounds <= resource.data.totalRounds + 1
+          && request.resource.data.round >= resource.data.round
+          && request.resource.data.round <= resource.data.round + 1
+          && (request.resource.data.starter == resource.data.starter
+              || request.resource.data.starter == 3 - resource.data.starter)
+          && (
+              // next round begins
+              (same('status')
+                && request.resource.data.turn != null
+                && request.resource.data.turn.phase in ['hint', 'reveal'])
+              ||
+              // game over
+              (request.resource.data.status == 'finished'
+                && request.resource.data.turn == null
+                && request.resource.data.winnerTeam ==
+                    (request.resource.data.scores['1'] > request.resource.data.scores['2'] ? 1 : 2))
+            );
+      }
+
+      // a hinter back-fills the revealed player after a round someone else closed
+      function fillRevealValid() {
+        return active()
+          && isHinterSeat()
+          && resource.data.status == 'playing'
+          && same('status')
+          && resource.data.turn != null
+          && resource.data.turn.phase == 'reveal'
+          && resource.data.revealPlayerId == null
+          && only(['revealPlayerId', 'usedPlayers'])
+          && request.resource.data.revealPlayerId is string
+          && request.resource.data.usedPlayers.size() == resource.data.usedPlayers.size() + 1
+          && usedPlayersGrowsSafely();
+      }
+
+      // read: joining by code requires reading the room doc inside the join transaction,
+      // so single-doc get stays open to any signed-in player; enumeration stays admin-only
+      allow get: if signedIn();
+      allow list: if isAdmin();
+
+      allow create: if active()
+        && request.resource.data.code == code
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.status == 'lobby'
+        && request.resource.data.rounds in [3, 5, 8, 10]
+        && request.resource.data.totalRounds == request.resource.data.rounds
+        && request.resource.data.duration in [20, 25, 30, 45, 50, 60]
+        && request.resource.data.members.size() == 1
+        && request.resource.data.members[request.auth.uid].name is string
+        && request.resource.data.scores['1'] == 0
+        && request.resource.data.scores['2'] == 0
+        && request.resource.data.round == 0
+        && request.resource.data.turn == null
+        && request.resource.data.phaseId == 0;
+
+      // dispatch on the changed-field set first, so only the matching validator runs
+      // (keeps evaluation under the per-request expression limit)
+      function updateDispatch() {
+        let aff = changed();
+        return (aff.hasOnly(['members']) && (joinValid() || leaveValid()))
+          || (aff.hasOnly(['members', 'seats', 'hostUid']) && leaveValid())
+          || (aff.hasOnly(['seats']) && (seatSelfValid() || seatRandomizeValid()))
+          || (aff.hasOnly(['status', 'rulesEndsAt', 'phaseId']) && startGameValid())
+          || (aff.hasOnly(['hints', 'turn', 'phaseId']) && hintValid())
+          || (aff.hasOnly(['lastGuess', 'turn', 'phaseId']) && guessValid())
+          || (aff.hasOnly(['scores', 'turn', 'lastEvent', 'revealPlayerId', 'usedPlayers', 'phaseId'])
+              && judgeValid())
+          || (aff.hasOnly(['turn', 'lastEvent', 'scores', 'revealPlayerId', 'usedPlayers',
+                          'totalRounds', 'status', 'winnerTeam', 'round', 'starter',
+                          'hints', 'lastGuess', 'rulesEndsAt', 'phaseId'])
+              && advanceValid())
+          || (aff.hasOnly(['revealPlayerId', 'usedPlayers']) && fillRevealValid());
+      }
+
+      allow update: if isAdmin() || updateDispatch();
+
+      allow delete: if isAdmin()
+        || (active() && resource.data.hostUid == request.auth.uid
+            && resource.data.status in ['lobby', 'finished']);
+
+      // ---------------- the hidden player ----------------
+      match /secret/{docId} {
+        function roomData() {
+          return get(/databases/$(database)/documents/rooms/$(code)).data;
+        }
+        // only the two seated hinters may read the hidden player
+        allow get: if isAdmin()
+          || (active()
+              && (roomData().seats.t1 == request.auth.uid
+                  || roomData().seats.t2 == request.auth.uid));
+        allow list: if false;
+        // written only as part of starting the next round: round counter must step exactly +1
+        allow create: if active()
+          && request.auth.uid in roomData().members.keys()
+          && roomData().status in ['rules', 'playing']
+          && request.resource.data.keys().toSet() == ['playerId', 'round'].toSet()
+          && request.resource.data.playerId is string
+          && request.resource.data.playerId.size() >= 1
+          && request.resource.data.round is int
+          && request.resource.data.round == roomData().round + 1;
+        allow update: if active()
+          && request.auth.uid in roomData().members.keys()
+          && roomData().status in ['rules', 'playing']
+          && request.resource.data.keys().toSet() == ['playerId', 'round'].toSet()
+          && request.resource.data.playerId is string
+          && request.resource.data.playerId.size() >= 1
+          && request.resource.data.round is int
+          && resource.data.round == roomData().round
+          && request.resource.data.round == roomData().round + 1;
+        allow delete: if false;
+      }
+    }
+
+    // ---------------- reports ----------------
+    match /reports/{id} {
+      allow create: if active()
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.reportedUid is string
+        && request.resource.data.reason is string
+        && request.resource.data.reason.size() >= 1
+        && request.resource.data.reason.size() <= 200
+        && (!request.resource.data.keys().hasAny(['notes'])
+            || request.resource.data.notes == null
+            || (request.resource.data.notes is string && request.resource.data.notes.size() <= 500));
+      allow get, list, update, delete: if isAdmin();
+    }
+
+    // ---------------- server clock ----------------
+    match /clock/{uid} {
+      allow get: if request.auth.uid == uid;
+      allow list: if false;
+      allow write: if request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['t']);
+    }
+  }
+}
