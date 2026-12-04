@@ -1,6 +1,6 @@
 {
-  "buildCommand": "npm run build",
-  "outputDirectory": "dist",
-  "installCommand": "npm install",
+  "buildCommand": "echo static-deploy",
+  "outputDirectory": "vercel-dist",
+  "installCommand": "echo no-install",
   "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
 }
