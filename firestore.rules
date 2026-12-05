@@ -405,7 +405,7 @@ service cloud.firestore {
           && request.resource.data.playerId is string
           && request.resource.data.playerId.size() >= 1
           && request.resource.data.round is int
-          && resource.data.round == roomData().round
+          && (resource.data.round == roomData().round || roomData().round == 0)
           && request.resource.data.round == roomData().round + 1;
         allow delete: if false;
       }
